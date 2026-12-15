@@ -1,1 +1,22 @@
-
+{
+  "schemaVersion": 1,
+  "id": "smoothaim",
+  "version": "${version}",
+  "name": "Smooth Aim Assist",
+  "description": "Gentle mouse-assisted aim dampening and subtle target tracking.",
+  "authors": [
+    "Custom"
+  ],
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.smoothaim.SmoothAimMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
