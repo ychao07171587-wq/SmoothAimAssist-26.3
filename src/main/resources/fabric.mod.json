@@ -11,6 +11,9 @@
   "entrypoints": {
     "client": [
       "com.smoothaim.SmoothAimMod"
+    ],
+    "modmenu": [
+      "com.smoothaim.ModMenuIntegration"
     ]
   },
   "depends": {
@@ -18,5 +21,9 @@
     "minecraft": "~26.3",
     "java": ">=25",
     "fabric-api": "*"
+  },
+  "suggests": {
+    "modmenu": "*",
+    "cloth-config": "*"
   }
 }
