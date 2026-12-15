@@ -9,10 +9,36 @@ base {
     archivesName = project.archives_base_name
 }
 
+repositories {
+    maven {
+        name = "Google Maven Central Mirror"
+        url = "https://maven-central.storage-download.googleapis.com/maven2"
+    }
+    maven {
+        name = "Terraformers"
+        url = "https://maven.terraformersmc.com/releases/"
+    }
+    maven {
+        name = "Shedaniel"
+        url = "https://maven.shedaniel.me/"
+    }
+    mavenCentral()
+}
+
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+    compileOnly "com.terraformersmc:modmenu:21.0.0"
+    localRuntime "com.terraformersmc:modmenu:21.0.0"
+
+    compileOnly("me.shedaniel.cloth:cloth-config-fabric:26.3.159") {
+        exclude(group: "net.fabricmc.fabric-api")
+    }
+    localRuntime("me.shedaniel.cloth:cloth-config-fabric:26.3.159") {
+        exclude(group: "net.fabricmc.fabric-api")
+    }
 }
 
 processResources {
