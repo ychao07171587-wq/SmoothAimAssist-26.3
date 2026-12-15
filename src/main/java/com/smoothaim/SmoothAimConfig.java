@@ -26,17 +26,22 @@ public class SmoothAimConfig {
     public boolean targetPlayers = true;
     public boolean targetMobs = true;
 
-    // 地面近战 & Spear Mace 参数（基于当前准星朝向 + 最近距离锁定）
-    public double maxRange = 8.5;          // 地面近战与 Spear 冲刺索敌距离（格）
-    public double meleeAuraRadius = 2.4;   // 敌人周围无形圆圈半径（格）：准星进入即触发
-    public float smoothFactor = 0.16f;     // 地面近战 / Spear 转向吸附力度
+    // 触发延迟条件（十字准星必须真正指在目标实体碰撞箱上持续这么久，才会激活锁定）
+    public float meleeLockDelaySec = 0.35f;   // 地面近战凝视触发延迟（秒），0 = 指向即锁
+    public float aerialLockDelaySec = 0.80f;  // 高空鞘翅/俯冲凝视触发延迟（秒），防止误锁路人
 
-    // Elytra Mace / 高空俯冲参数（优先锁定凝视最久的目标 + 粘滞单目标锁）
+    // 地面近战参数（“无形圆圈”仅在锁定成功后作为维持跟随范围）
+    public double maxRange = 7.5;             // 地面近战索敌距离（格）
+    public double meleeAuraRadius = 2.0;      // 锁定后维持跟随的无形圆圈半径（格）
+    public float smoothFactor = 0.045f;       // 地面近战平滑吸附力度（严格按设定值执行，不暗中倍增）
+
+    // Elytra Mace / 高空俯冲参数
     public boolean aerialBoostEnabled = true;
-    public double aerialMaxRange = 55.0;
-    public double aerialAuraRadius = 4.5;  // 高空俯冲时敌人周围无形圆圈半径（格）
-    public float aerialSmoothFactor = 0.25f;
-    public float velocityPrediction = 1.15f;
+    public double minTakeoffHeight = 6.0;     // 鞘翅起飞离地至少多少格才允许启动锁敌（防止起飞撞脸）
+    public double aerialMaxRange = 55.0;      // 高空俯冲索敌距离（格）
+    public double aerialAuraRadius = 3.8;     // 高空锁定后维持跟随的无形圆圈半径（格）
+    public float aerialSmoothFactor = 0.08f;  // 高空俯冲平滑吸附力度
+    public float velocityPrediction = 1.0f;   // 高空移动落点预判倍率
 
     public static void load() {
         if (CONFIG_FILE.exists()) {
@@ -45,12 +50,13 @@ public class SmoothAimConfig {
                 if (loaded != null) {
                     INSTANCE = loaded;
                     if (INSTANCE.toggleKey == 0) INSTANCE.toggleKey = InputConstants.KEY_NUMPAD5;
-                    if (INSTANCE.maxRange <= 0) INSTANCE.maxRange = 8.5;
-                    if (INSTANCE.meleeAuraRadius <= 0) INSTANCE.meleeAuraRadius = 2.4;
-                    if (INSTANCE.smoothFactor <= 0) INSTANCE.smoothFactor = 0.16f;
+                    if (INSTANCE.maxRange <= 0) INSTANCE.maxRange = 7.5;
+                    if (INSTANCE.meleeAuraRadius <= 0) INSTANCE.meleeAuraRadius = 2.0;
+                    if (INSTANCE.smoothFactor <= 0) INSTANCE.smoothFactor = 0.045f;
+                    if (INSTANCE.minTakeoffHeight < 0) INSTANCE.minTakeoffHeight = 6.0;
                     if (INSTANCE.aerialMaxRange <= 0) INSTANCE.aerialMaxRange = 55.0;
-                    if (INSTANCE.aerialAuraRadius <= 0) INSTANCE.aerialAuraRadius = 4.5;
-                    if (INSTANCE.aerialSmoothFactor <= 0) INSTANCE.aerialSmoothFactor = 0.25f;
+                    if (INSTANCE.aerialAuraRadius <= 0) INSTANCE.aerialAuraRadius = 3.8;
+                    if (INSTANCE.aerialSmoothFactor <= 0) INSTANCE.aerialSmoothFactor = 0.08f;
                 }
             } catch (Exception e) {
                 e.printStackTrace();
