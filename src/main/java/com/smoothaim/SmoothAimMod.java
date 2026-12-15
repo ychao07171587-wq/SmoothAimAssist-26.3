@@ -21,8 +21,8 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -100,14 +100,14 @@ public class SmoothAimMod implements ClientModInitializer {
 
     /**
      * 区分“高空鞘翅/重锤俯冲模式”与“地面近战/Spear冲刺模式”：
-     * 注意：手持 Spear（长矛）时优先按近战/极速转身逻辑处理（基于准星朝向+距离），
+     * 手持 Spear（长矛）时优先按近战/极速转身逻辑处理（基于准星朝向+距离），
      * 鞘翅滑翔或高空自由落体砸锤时按高空凝视锁定逻辑处理。
      */
     private boolean isAerialDiveState(LocalPlayer player, SmoothAimConfig cfg) {
         if (!cfg.aerialBoostEnabled) return false;
         ItemStack mainHand = player.getMainHandItem();
         if (isSpearItem(mainHand)) {
-            return false; // Spear Mace 冲刺转向极快，走朝向+距离锁定模式
+            return false;
         }
 
         boolean isGliding = player.isFallFlying();
@@ -168,7 +168,7 @@ public class SmoothAimMod implements ClientModInitializer {
             lockedInAerialMode = aerialMode;
         }
 
-        // 1. 先检查当前已锁定的单个目标是否依然有效且未脱离脱锁阈值（1.6倍圆圈防意外脱锁）
+        // 1. 先检查当前已锁定的单个目标是否依然有效且未脱离脱锁阈值（1.65倍圆圈防意外脱锁）
         if (lockedTarget != null) {
             if (!isTargetStillValid(player, lockedTarget, cfg, activeRange, activeAuraRadius * 1.65, aerialMode)) {
                 lockedTarget = null;
@@ -228,7 +228,6 @@ public class SmoothAimMod implements ClientModInitializer {
         double centerX = (box.minX + box.maxX) * 0.5;
         double centerZ = (box.minZ + box.maxZ) * 0.5;
 
-        // 空中砸锤瞄准碰撞箱中下部（48%高度），地面近战/Spear瞄准胸口中心（58%高度），严格钳制在碰撞箱内部
         double heightRatio = aerialMode ? 0.48 : 0.58;
         double aimY = Mth.clamp(
                 box.minY + (box.maxY - box.minY) * heightRatio,
@@ -238,7 +237,6 @@ public class SmoothAimMod implements ClientModInitializer {
 
         Vec3 aimPoint = new Vec3(centerX, aimY, centerZ);
 
-        // 空中高速俯冲时加入水平移动预判，使准星落在敌人即将到达的碰撞箱中心
         if (aerialMode && cfg.velocityPrediction > 0.0f) {
             Vec3 eyePos = player.getEyePosition();
             double dist = eyePos.distanceTo(aimPoint);
@@ -285,15 +283,14 @@ public class SmoothAimMod implements ClientModInitializer {
         }
 
         // 未被准星圆圈覆盖的目标，凝视计数快速衰减
-        Iterator> it = gazeTicksMap.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<Integer, Integer> entry = it.next();
-            if (!seenThisTick.containsKey(entry.getKey())) {
-                int next = entry.getValue() - 2;
+        List<Integer> trackedIds = new ArrayList<>(gazeTicksMap.keySet());
+        for (Integer id : trackedIds) {
+            if (!seenThisTick.containsKey(id)) {
+                int next = gazeTicksMap.getOrDefault(id, 0) - 2;
                 if (next <= 0) {
-                    it.remove();
+                    gazeTicksMap.remove(id);
                 } else {
-                    entry.setValue(next);
+                    gazeTicksMap.put(id, next);
                 }
             }
         }
@@ -336,12 +333,10 @@ public class SmoothAimMod implements ClientModInitializer {
 
             double score;
             if (aerialMode) {
-                // 高空模式：凝视时间越长，分数越低（越优先被锁定）；凝视时间相同时看准星贴近度
                 int gazeTicks = gazeTicksMap.getOrDefault(living.getId(), 0);
                 double gazeWeight = 1.0 / (1.0 + gazeTicks * 0.35);
                 score = (perpDist / auraRadius) * gazeWeight * playerBonus;
             } else {
-                // 地面近战 & Spear Mace 模式：70% 权重看距离最近 + 30% 权重看准星朝向贴近度
                 double normDist = dist / maxRange;
                 double normAngle = perpDist / auraRadius;
                 score = (normDist * 0.70 + normAngle * 0.30) * playerBonus;
