@@ -8,6 +8,7 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
@@ -21,22 +22,24 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 
 public class SmoothAimMod implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static float lastYaw = 0f;
     private static float lastPitch = 0f;
 
-    // 同一时间严格只锁定一个目标（粘滞锁定，绝不乱跳）
+    // 凝视蓄力计时器：只有十字准星真正指在目标碰撞箱上并累计够时间，才会晋升为 lockedTarget
+    private static int hoveringEntityId = -1;
+    private static int hoverTicks = 0;
+
+    // 正式锁定的唯一目标（锁定后才启用“无形圆圈”维持跟踪）
     private static LivingEntity lockedTarget = null;
     private static boolean lockedInAerialMode = false;
 
-    // 记录每个实体被准星圆圈盯住的持续时间（tick），用于高空俯冲时优先锁定凝视最久的目标
-    private static final Map<Integer, Integer> gazeTicksMap = new HashMap<>();
+    // 鞘翅起飞保护计时器（刚起飞爬升的前 15 ticks 不锁敌，防止一头撞向地面敌人）
+    private static int flightTicks = 0;
 
     @Override
     public void onInitializeClient() {
@@ -55,7 +58,7 @@ public class SmoothAimMod implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             syncKeyMappingFromConfig();
-            clearLockState();
+            clearAllLockState();
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
@@ -63,13 +66,13 @@ public class SmoothAimMod implements ClientModInitializer {
                 SmoothAimConfig.INSTANCE.enabled = !SmoothAimConfig.INSTANCE.enabled;
                 SmoothAimConfig.save();
                 if (!SmoothAimConfig.INSTANCE.enabled) {
-                    clearLockState();
+                    clearAllLockState();
                 }
                 sendEnabledMessage(client);
             }
 
             if (client.player == null || client.level == null || !client.mouseHandler.isMouseGrabbed()) {
-                clearLockState();
+                clearAllLockState();
                 return;
             }
 
@@ -77,10 +80,12 @@ public class SmoothAimMod implements ClientModInitializer {
         });
     }
 
-    private static void clearLockState() {
+    private static void clearAllLockState() {
+        hoveringEntityId = -1;
+        hoverTicks = 0;
         lockedTarget = null;
         lockedInAerialMode = false;
-        gazeTicksMap.clear();
+        flightTicks = 0;
     }
 
     public static void syncKeyMappingFromConfig() {
@@ -93,104 +98,141 @@ public class SmoothAimMod implements ClientModInitializer {
     public static void sendEnabledMessage(Minecraft client) {
         if (client != null && client.player != null) {
             client.player.sendOverlayMessage(Component.literal(
-                    "§b[Smooth Aim] §f" + (SmoothAimConfig.INSTANCE.enabled ? "§a已开启 (单目标锁定 + 鞘翅重锤增强)" : "§c已关闭")
+                    "§b[Smooth Aim] §f" + (SmoothAimConfig.INSTANCE.enabled ? "§a已开启 (精准凝视延迟锁定)" : "§c已关闭")
             ));
         }
     }
 
     /**
-     * 区分“高空鞘翅/重锤俯冲模式”与“地面近战/Spear冲刺模式”：
-     * 手持 Spear（长矛）时优先按近战/极速转身逻辑处理（基于准星朝向+距离），
-     * 鞘翅滑翔或高空自由落体砸锤时按高空凝视锁定逻辑处理。
+     * 计算玩家当前距离下方实心方块的垂直高度（格）
      */
-    private boolean isAerialDiveState(LocalPlayer player, SmoothAimConfig cfg) {
+    private double getHeightAboveGround(LocalPlayer player) {
+        if (player.onGround()) return 0.0;
+        BlockPos pos = player.blockPosition();
+        for (int i = 0; i <= 40; i++) {
+            BlockPos check = pos.below(i);
+            if (!player.level().getBlockState(check).isAir()) {
+                return player.getY() - (check.getY() + 1.0);
+            }
+        }
+        return 40.0;
+    }
+
+    /**
+     * 判断是否进入高空鞘翅/重锤俯冲模式：
+     * 必须满足起飞保护（已经飞离地面超过设定高度，且不是刚起飞的前 0.75 秒），
+     * 防止刚点烟花起飞时把准星拉向地面敌人导致撞脸！
+     */
+    private boolean isAerialDiveReady(LocalPlayer player, SmoothAimConfig cfg) {
         if (!cfg.aerialBoostEnabled) return false;
         ItemStack mainHand = player.getMainHandItem();
         if (isSpearItem(mainHand)) {
             return false;
         }
 
-        boolean isGliding = player.isFallFlying();
-        boolean isHighFall = !player.onGround() && player.getDeltaMovement().y < -0.42;
-        boolean holdingAerialWeaponInAir = !player.onGround()
+        if (player.isFallFlying()) {
+            flightTicks++;
+        } else {
+            flightTicks = 0;
+        }
+
+        double heightAboveGround = getHeightAboveGround(player);
+        if (heightAboveGround < cfg.minTakeoffHeight) {
+            return false;
+        }
+
+        // 刚起飞的前 15 ticks（0.75秒）处于爬升阶段，禁止触发高空锁敌
+        if (player.isFallFlying() && flightTicks < 15) {
+            return false;
+        }
+
+        boolean isGlidingHigh = player.isFallFlying();
+        boolean isHighDrop = !player.onGround() && player.getDeltaMovement().y < -0.45;
+        boolean holdingAerialWeaponHigh = !player.onGround()
                 && (mainHand.is(Items.MACE) || mainHand.is(Items.TRIDENT) || mainHand.is(Items.FIREWORK_ROCKET));
 
-        return isGliding || isHighFall || holdingAerialWeaponInAir;
+        return isGlidingHigh || isHighDrop || holdingAerialWeaponHigh;
     }
 
     private void applyGentleAimAssist(Minecraft client, LocalPlayer player) {
         SmoothAimConfig cfg = SmoothAimConfig.INSTANCE;
         if (!cfg.enabled) {
             updateLastAngles(player);
-            clearLockState();
+            clearAllLockState();
             return;
         }
 
-        boolean aerialMode = isAerialDiveState(player, cfg);
+        boolean aerialMode = isAerialDiveReady(player, cfg);
 
         if (cfg.weaponOnly && !aerialMode && !isCombatWeapon(player.getMainHandItem())) {
             updateLastAngles(player);
-            clearLockState();
+            clearAllLockState();
             return;
         }
 
-        float mouseDeltaYaw = Math.abs(Mth.wrapDegrees(player.getYRot() - lastYaw));
-        float mouseDeltaPitch = Math.abs(player.getXRot() - lastPitch);
+        float rawDeltaYaw = Mth.wrapDegrees(player.getYRot() - lastYaw);
+        float rawDeltaPitch = player.getXRot() - lastPitch;
+        float mouseMoveMag = (float) Math.hypot(rawDeltaYaw, rawDeltaPitch);
 
-        // 玩家大幅度主动甩鼠标（例如 Spear Mace 180度急转身）时，主动解除旧目标锁定，立刻锁定转身后的新目标
-        if (mouseDeltaYaw > 28.0f || mouseDeltaPitch > 25.0f) {
+        // 只要玩家主动大幅甩动鼠标（超过 9 度），立刻释放锁定，绝不跟手抢控制权
+        if (mouseMoveMag > 9.0f) {
             lockedTarget = null;
         }
-
-        boolean playerIsAiming = aerialMode
-                || mouseDeltaYaw > 0.08f
-                || mouseDeltaPitch > 0.08f
-                || client.options.keyAttack.isDown()
-                || client.options.keyUse.isDown();
 
         updateLastAngles(player);
 
         double activeRange = aerialMode ? cfg.aerialMaxRange : cfg.maxRange;
         double activeAuraRadius = aerialMode ? cfg.aerialAuraRadius : cfg.meleeAuraRadius;
         float activeSmooth = aerialMode ? cfg.aerialSmoothFactor : cfg.smoothFactor;
+        int requiredDelayTicks = Math.max(0, Math.round((aerialMode ? cfg.aerialLockDelaySec : cfg.meleeLockDelaySec) * 20.0f));
 
-        // 实时更新所有候选目标的“凝视时长”
-        List<LivingEntity> validCandidates = getValidCandidates(player, cfg, activeRange + activeAuraRadius);
-        updateGazeTimers(player, validCandidates, activeRange, activeAuraRadius, aerialMode);
-
-        if (!playerIsAiming) {
-            return;
-        }
-
-        // 如果模式发生了切换（比如从高空落地转入地面近战），重新评估一次最佳目标
+        // 模式切换时重置锁定，避免地面与高空目标混淆
         if (lockedInAerialMode != aerialMode) {
             lockedTarget = null;
+            hoveringEntityId = -1;
+            hoverTicks = 0;
             lockedInAerialMode = aerialMode;
         }
 
-        // 1. 先检查当前已锁定的单个目标是否依然有效且未脱离脱锁阈值（1.65倍圆圈防意外脱锁）
-        if (lockedTarget != null) {
-            if (!isTargetStillValid(player, lockedTarget, cfg, activeRange, activeAuraRadius * 1.65, aerialMode)) {
-                lockedTarget = null;
+        // 1. 第一阶段（未锁定状态）：只有当十字准星射线【真正指在目标物理碰撞箱上】且持续达到延迟时间，才触发锁定！
+        //    （此时绝不使用大圆圈吸人，路过任何生物都不会偏转准星）
+        LivingEntity crosshairEntity = findEntityDirectlyUnderCrosshair(player, cfg, activeRange);
+        if (crosshairEntity != null) {
+            if (crosshairEntity.getId() == hoveringEntityId) {
+                hoverTicks++;
+            } else {
+                hoveringEntityId = crosshairEntity.getId();
+                hoverTicks = 1;
+            }
+
+            // 只有凝视时间达到要求，才正式锁定这个目标！
+            if (lockedTarget == null && hoverTicks >= requiredDelayTicks) {
+                lockedTarget = crosshairEntity;
+                lockedInAerialMode = aerialMode;
+            }
+        } else {
+            // 准星移开实体碰撞箱后，凝视蓄力快速清零
+            hoverTicks = Math.max(0, hoverTicks - 2);
+            if (hoverTicks == 0) {
+                hoveringEntityId = -1;
             }
         }
 
-        // 2. 只有当当前没有锁定目标时，才根据当前模式选取唯一的最佳目标
-        if (lockedTarget == null) {
-            lockedTarget = selectSingleTarget(player, validCandidates, activeRange, activeAuraRadius, aerialMode);
-            lockedInAerialMode = aerialMode;
-        }
-
-        if (lockedTarget == null) {
+        // 2. 第二阶段（已正式锁定状态）：仅限在已锁定目标的“无形圆圈”范围内维持柔和跟随
+        if (lockedTarget != null) {
+            if (!isLockedTargetStillInsideAura(player, lockedTarget, cfg, activeRange, activeAuraRadius, aerialMode)) {
+                lockedTarget = null;
+                return;
+            }
+        } else {
             return;
         }
 
-        // 3. 计算目标碰撞箱（Hitbox）内的精确必中瞄准点
+        // 3. 计算目标真实碰撞箱内部的最佳命中点，进行极其柔和的辅助跟踪
         Vec3 eyePos = player.getEyePosition();
         Vec3 targetHitPoint = computeExactHitboxAimPoint(player, lockedTarget, cfg, aerialMode);
 
         Vec3 diff = targetHitPoint.subtract(eyePos);
-        double dist3D = diff.length();
         double horizDist = Math.sqrt(diff.x * diff.x + diff.z * diff.z);
 
         float desiredYaw = (float) (Mth.atan2(diff.z, diff.x) * (180.0 / Math.PI)) - 90.0f;
@@ -199,21 +241,24 @@ public class SmoothAimMod implements ClientModInitializer {
         float yawError = Mth.wrapDegrees(desiredYaw - player.getYRot());
         float pitchError = desiredPitch - player.getXRot();
 
-        // 极小死区保证准星稳稳落在实体碰撞箱内部
-        float deadzone = aerialMode ? 0.30f : 0.50f;
+        // 如果玩家正在主动反向拉动鼠标想脱离目标，立刻减弱或让出控制权，保证随时轻松甩开
+        if (mouseMoveMag > 1.2f) {
+            boolean fightingYaw = (rawDeltaYaw * yawError) < 0 && Math.abs(rawDeltaYaw) > 1.5f;
+            boolean fightingPitch = (rawDeltaPitch * pitchError) < 0 && Math.abs(rawDeltaPitch) > 1.5f;
+            if (fightingYaw || fightingPitch) {
+                lockedTarget = null;
+                return;
+            }
+        }
+
+        float deadzone = aerialMode ? 0.35f : 0.60f;
         if (Math.abs(yawError) < deadzone && Math.abs(pitchError) < deadzone) {
             return;
         }
 
-        float finalSmooth = activeSmooth;
-        if (aerialMode && dist3D < 10.0) {
-            finalSmooth = Mth.clamp(activeSmooth * 1.45f, 0.12f, 0.65f);
-        } else if (!aerialMode && dist3D < 4.5) {
-            finalSmooth = Mth.clamp(activeSmooth * 1.35f, 0.10f, 0.60f);
-        }
-
-        float stepYaw = yawError * finalSmooth;
-        float stepPitch = pitchError * finalSmooth;
+        // 严格按照设定的 smoothFactor 执行，绝不暗中放大，保证手感细腻不生硬
+        float stepYaw = yawError * activeSmooth;
+        float stepPitch = pitchError * activeSmooth;
 
         player.setYRot(player.getYRot() + stepYaw);
         player.setXRot(Mth.clamp(player.getXRot() + stepPitch, -90.0f, 90.0f));
@@ -221,14 +266,83 @@ public class SmoothAimMod implements ClientModInitializer {
     }
 
     /**
-     * 计算目标真实物理碰撞箱（AABB）内部的最佳攻击点，确保挥锤/刺矛/平砍都能实打实命中实体！
+     * 严格射线检测：只有十字准星真正指向目标的物理碰撞箱（仅略微放宽 0.12 格防网络延迟抖动）时才返回目标。
+     * 绝不提前用大圆圈吸人！
      */
+    private LivingEntity findEntityDirectlyUnderCrosshair(LocalPlayer player, SmoothAimConfig cfg, double maxRange) {
+        Vec3 eyePos = player.getEyePosition();
+        Vec3 lookVec = player.getLookAngle().normalize();
+        Vec3 endPos = eyePos.add(lookVec.scale(maxRange));
+
+        AABB searchBox = player.getBoundingBox().expandTowards(lookVec.scale(maxRange)).inflate(1.0);
+        List<Entity> candidates = player.level().getEntities(player, searchBox, e ->
+                e instanceof LivingEntity living
+                        && living.isAlive()
+                        && !(living instanceof ArmorStand)
+                        && !living.isInvisibleTo(player)
+                        && player.hasLineOfSight(living)
+                        && ((living instanceof Player && cfg.targetPlayers)
+                        || (!(living instanceof Player) && cfg.targetMobs))
+        );
+
+        LivingEntity closestHit = null;
+        double closestDist = maxRange;
+
+        for (Entity entity : candidates) {
+            LivingEntity living = (LivingEntity) entity;
+            // 仅对真实碰撞箱做 0.12 格微小容差，确保准星真的指在人身上
+            AABB hitBox = living.getBoundingBox().inflate(0.12);
+            Optional<Vec3> hitPoint = hitBox.clip(eyePos, endPos);
+            if (hitPoint.isPresent()) {
+                double dist = eyePos.distanceTo(hitPoint.get());
+                if (dist < closestDist) {
+                    closestDist = dist;
+                    closestHit = living;
+                }
+            }
+        }
+        return closestHit;
+    }
+
+    /**
+     * 只有已经正式锁定的目标，才会检查其是否仍在“无形圆圈”范围内维持跟随
+     */
+    private boolean isLockedTargetStillInsideAura(LocalPlayer player, LivingEntity target, SmoothAimConfig cfg,
+                                                  double maxRange, double auraRadius, boolean aerialMode) {
+        if (target == null || !target.isAlive() || target.isRemoved()) return false;
+        if (target.isInvisibleTo(player) || !player.hasLineOfSight(target)) return false;
+        if (target instanceof Player && !cfg.targetPlayers) return false;
+        if (!(target instanceof Player) && !cfg.targetMobs) return false;
+
+        Vec3 eyePos = player.getEyePosition();
+        Vec3 lookVec = player.getLookAngle().normalize();
+
+        AABB box = target.getBoundingBox();
+        double heightRatio = aerialMode ? 0.50 : 0.58;
+        Vec3 center = new Vec3(
+                (box.minX + box.maxX) * 0.5,
+                box.minY + (box.maxY - box.minY) * heightRatio,
+                (box.minZ + box.maxZ) * 0.5
+        );
+
+        Vec3 toTarget = center.subtract(eyePos);
+        double dist = toTarget.length();
+        if (dist > maxRange || dist < 0.05) return false;
+
+        double forwardProj = toTarget.dot(lookVec);
+        if (forwardProj <= 0.0) return false;
+
+        Vec3 closestPointOnRay = eyePos.add(lookVec.scale(forwardProj));
+        double perpDist = center.distanceTo(closestPointOnRay);
+        return perpDist <= auraRadius;
+    }
+
     private Vec3 computeExactHitboxAimPoint(LocalPlayer player, LivingEntity target, SmoothAimConfig cfg, boolean aerialMode) {
         AABB box = target.getBoundingBox();
         double centerX = (box.minX + box.maxX) * 0.5;
         double centerZ = (box.minZ + box.maxZ) * 0.5;
 
-        double heightRatio = aerialMode ? 0.48 : 0.58;
+        double heightRatio = aerialMode ? 0.50 : 0.58;
         double aimY = Mth.clamp(
                 box.minY + (box.maxY - box.minY) * heightRatio,
                 box.minY + 0.15,
@@ -251,127 +365,6 @@ public class SmoothAimMod implements ClientModInitializer {
         }
 
         return aimPoint;
-    }
-
-    private List<LivingEntity> getValidCandidates(LocalPlayer player, SmoothAimConfig cfg, double searchRadius) {
-        AABB searchBox = player.getBoundingBox().inflate(searchRadius);
-        List<Entity> raw = player.level().getEntities(player, searchBox, e ->
-                e instanceof LivingEntity living
-                        && living.isAlive()
-                        && !(living instanceof ArmorStand)
-                        && !living.isInvisibleTo(player)
-                        && player.hasLineOfSight(living)
-                        && ((living instanceof Player && cfg.targetPlayers)
-                        || (!(living instanceof Player) && cfg.targetMobs))
-        );
-        return raw.stream().map(e -> (LivingEntity) e).toList();
-    }
-
-    private void updateGazeTimers(LocalPlayer player, List<LivingEntity> candidates, double maxRange, double auraRadius, boolean aerialMode) {
-        Vec3 eyePos = player.getEyePosition();
-        Vec3 lookVec = player.getLookAngle().normalize();
-
-        Map<Integer, Boolean> seenThisTick = new HashMap<>();
-        for (LivingEntity living : candidates) {
-            double perpDist = getPerpDistanceToAura(eyePos, lookVec, living, maxRange, aerialMode);
-            if (perpDist >= 0.0 && perpDist <= auraRadius) {
-                int id = living.getId();
-                seenThisTick.put(id, true);
-                int prev = gazeTicksMap.getOrDefault(id, 0);
-                gazeTicksMap.put(id, Math.min(prev + 1, 200));
-            }
-        }
-
-        // 未被准星圆圈覆盖的目标，凝视计数快速衰减
-        List<Integer> trackedIds = new ArrayList<>(gazeTicksMap.keySet());
-        for (Integer id : trackedIds) {
-            if (!seenThisTick.containsKey(id)) {
-                int next = gazeTicksMap.getOrDefault(id, 0) - 2;
-                if (next <= 0) {
-                    gazeTicksMap.remove(id);
-                } else {
-                    gazeTicksMap.put(id, next);
-                }
-            }
-        }
-    }
-
-    private boolean isTargetStillValid(LocalPlayer player, LivingEntity target, SmoothAimConfig cfg,
-                                       double maxRange, double breakAuraRadius, boolean aerialMode) {
-        if (target == null || !target.isAlive() || target.isRemoved()) return false;
-        if (target.isInvisibleTo(player) || !player.hasLineOfSight(target)) return false;
-        if (target instanceof Player && !cfg.targetPlayers) return false;
-        if (!(target instanceof Player) && !cfg.targetMobs) return false;
-
-        Vec3 eyePos = player.getEyePosition();
-        Vec3 lookVec = player.getLookAngle().normalize();
-        double perpDist = getPerpDistanceToAura(eyePos, lookVec, target, maxRange, aerialMode);
-        return perpDist >= 0.0 && perpDist <= breakAuraRadius;
-    }
-
-    /**
-     * 核心双模式选敌器：
-     * - 空中模式（Elytra / Mace 俯冲）：优先选择准星凝视时间最长（gazeTicks 最高）的目标，避免地面杂兵抢锁；
-     * - 地面近战 & Spear Mace 模式：根据准星朝向（贴近度）+ 距离最近锁定，180度转身瞬间锁定面前最近敌人。
-     */
-    private LivingEntity selectSingleTarget(LocalPlayer player, List<LivingEntity> candidates,
-                                            double maxRange, double auraRadius, boolean aerialMode) {
-        Vec3 eyePos = player.getEyePosition();
-        Vec3 lookVec = player.getLookAngle().normalize();
-
-        LivingEntity best = null;
-        double bestScore = Double.MAX_VALUE;
-
-        for (LivingEntity living : candidates) {
-            double perpDist = getPerpDistanceToAura(eyePos, lookVec, living, maxRange, aerialMode);
-            if (perpDist < 0.0 || perpDist > auraRadius) {
-                continue;
-            }
-
-            double dist = eyePos.distanceTo(living.getBoundingBox().getCenter());
-            double playerBonus = (living instanceof Player) ? 0.72 : 1.0;
-
-            double score;
-            if (aerialMode) {
-                int gazeTicks = gazeTicksMap.getOrDefault(living.getId(), 0);
-                double gazeWeight = 1.0 / (1.0 + gazeTicks * 0.35);
-                score = (perpDist / auraRadius) * gazeWeight * playerBonus;
-            } else {
-                double normDist = dist / maxRange;
-                double normAngle = perpDist / auraRadius;
-                score = (normDist * 0.70 + normAngle * 0.30) * playerBonus;
-            }
-
-            if (score < bestScore) {
-                bestScore = score;
-                best = living;
-            }
-        }
-        return best;
-    }
-
-    private double getPerpDistanceToAura(Vec3 eyePos, Vec3 lookVec, LivingEntity living, double maxRange, boolean aerialMode) {
-        AABB box = living.getBoundingBox();
-        double heightRatio = aerialMode ? 0.48 : 0.58;
-        Vec3 center = new Vec3(
-                (box.minX + box.maxX) * 0.5,
-                box.minY + (box.maxY - box.minY) * heightRatio,
-                (box.minZ + box.maxZ) * 0.5
-        );
-
-        Vec3 toTarget = center.subtract(eyePos);
-        double dist = toTarget.length();
-        if (dist > maxRange || dist < 0.05) {
-            return -1.0;
-        }
-
-        double forwardProj = toTarget.dot(lookVec);
-        if (forwardProj <= 0.0) {
-            return -1.0;
-        }
-
-        Vec3 closestPointOnRay = eyePos.add(lookVec.scale(forwardProj));
-        return center.distanceTo(closestPointOnRay);
     }
 
     private boolean isSpearItem(ItemStack stack) {
