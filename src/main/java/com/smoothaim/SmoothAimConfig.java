@@ -9,6 +9,8 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 public class SmoothAimConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -22,9 +24,13 @@ public class SmoothAimConfig {
     // 基础开关与热键
     public boolean enabled = true;
     public int toggleKey = InputConstants.KEY_NUMPAD5;
+    public int addHeldItemKey = InputConstants.KEY_NUMPAD6; // 一键将当前手持物品加入/移除自定义锁敌列表
     public boolean weaponOnly = true;
     public boolean targetPlayers = true;
     public boolean targetMobs = true;
+
+    // 自定义触发锁敌物品列表（默认包含 wind_charge 风弹，支持填完整ID如 minecraft:wind_charge 或简写 wind_charge）
+    public List<String> customTriggerItems = new ArrayList<>(List.of("wind_charge"));
 
     // 触发延迟条件（十字准星必须真正指在目标实体碰撞箱上持续这么久，才会激活锁定）
     public float meleeLockDelaySec = 0.35f;   // 地面近战凝视触发延迟（秒），0 = 指向即锁
@@ -50,6 +56,10 @@ public class SmoothAimConfig {
                 if (loaded != null) {
                     INSTANCE = loaded;
                     if (INSTANCE.toggleKey == 0) INSTANCE.toggleKey = InputConstants.KEY_NUMPAD5;
+                    if (INSTANCE.addHeldItemKey == 0) INSTANCE.addHeldItemKey = InputConstants.KEY_NUMPAD6;
+                    if (INSTANCE.customTriggerItems == null) {
+                        INSTANCE.customTriggerItems = new ArrayList<>(List.of("wind_charge"));
+                    }
                     if (INSTANCE.maxRange <= 0) INSTANCE.maxRange = 7.5;
                     if (INSTANCE.meleeAuraRadius <= 0) INSTANCE.meleeAuraRadius = 2.0;
                     if (INSTANCE.smoothFactor <= 0) INSTANCE.smoothFactor = 0.045f;
