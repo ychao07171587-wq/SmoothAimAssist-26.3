@@ -23,10 +23,12 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 public class SmoothAimMod implements ClientModInitializer {
     private static KeyMapping toggleKey;
+    private static KeyMapping addHeldItemKey;
     private static float lastYaw = 0f;
     private static float lastPitch = 0f;
 
@@ -56,6 +58,13 @@ public class SmoothAimMod implements ClientModInitializer {
                 category
         ));
 
+        addHeldItemKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.smoothaim.add_held_item",
+                InputConstants.Type.KEYBOARD,
+                SmoothAimConfig.INSTANCE.addHeldItemKey,
+                category
+        ));
+
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             syncKeyMappingFromConfig();
             clearAllLockState();
@@ -71,6 +80,12 @@ public class SmoothAimMod implements ClientModInitializer {
                 sendEnabledMessage(client);
             }
 
+            while (addHeldItemKey.consumeClick()) {
+                if (client.player != null) {
+                    toggleHeldItemInCustomList(client.player);
+                }
+            }
+
             if (client.player == null || client.level == null || !client.mouseHandler.isMouseGrabbed()) {
                 clearAllLockState();
                 return;
@@ -78,6 +93,39 @@ public class SmoothAimMod implements ClientModInitializer {
 
             applyGentleAimAssist(client, client.player);
         });
+    }
+
+    private void toggleHeldItemInCustomList(LocalPlayer player) {
+        ItemStack held = player.getMainHandItem();
+        if (held.isEmpty()) {
+            player.sendOverlayMessage(Component.literal("§b[Smooth Aim] §e请先在主手拿着要添加的物品！"));
+            return;
+        }
+        Identifier id = BuiltInRegistries.ITEM.getKey(held.getItem());
+        if (id == null) return;
+
+        String shortId = id.getPath().toLowerCase(Locale.ROOT);
+        String fullId = id.toString().toLowerCase(Locale.ROOT);
+        List<String> list = SmoothAimConfig.INSTANCE.customTriggerItems;
+
+        boolean removed = list.removeIf(entry -> {
+            if (entry == null) return false;
+            String norm = entry.trim().toLowerCase(Locale.ROOT);
+            return norm.equals(shortId) || norm.equals(fullId);
+        });
+
+        if (removed) {
+            SmoothAimConfig.save();
+            player.sendOverlayMessage(Component.literal(
+                    "§b[Smooth Aim] §c已从自定义触发物品移出: §f" + held.getHoverName().getString() + " §7(" + shortId + ")"
+            ));
+        } else {
+            list.add(shortId);
+            SmoothAimConfig.save();
+            player.sendOverlayMessage(Component.literal(
+                    "§b[Smooth Aim] §a已加入自定义触发物品: §f" + held.getHoverName().getString() + " §7(" + shortId + ")"
+            ));
+        }
     }
 
     private static void clearAllLockState() {
@@ -91,8 +139,11 @@ public class SmoothAimMod implements ClientModInitializer {
     public static void syncKeyMappingFromConfig() {
         if (toggleKey != null) {
             toggleKey.setKey(InputConstants.Type.KEYBOARD.getOrCreate(SmoothAimConfig.INSTANCE.toggleKey));
-            KeyMapping.resetMapping();
         }
+        if (addHeldItemKey != null) {
+            addHeldItemKey.setKey(InputConstants.Type.KEYBOARD.getOrCreate(SmoothAimConfig.INSTANCE.addHeldItemKey));
+        }
+        KeyMapping.resetMapping();
     }
 
     public static void sendEnabledMessage(Minecraft client) {
@@ -103,9 +154,6 @@ public class SmoothAimMod implements ClientModInitializer {
         }
     }
 
-    /**
-     * 计算玩家当前距离下方实心方块的垂直高度（格）
-     */
     private double getHeightAboveGround(LocalPlayer player) {
         if (player.onGround()) return 0.0;
         BlockPos pos = player.blockPosition();
@@ -118,11 +166,6 @@ public class SmoothAimMod implements ClientModInitializer {
         return 40.0;
     }
 
-    /**
-     * 判断是否进入高空鞘翅/重锤俯冲模式：
-     * 必须满足起飞保护（已经飞离地面超过设定高度，且不是刚起飞的前 0.75 秒），
-     * 防止刚点烟花起飞时把准星拉向地面敌人导致撞脸！
-     */
     private boolean isAerialDiveReady(LocalPlayer player, SmoothAimConfig cfg) {
         if (!cfg.aerialBoostEnabled) return false;
         ItemStack mainHand = player.getMainHandItem();
@@ -141,7 +184,6 @@ public class SmoothAimMod implements ClientModInitializer {
             return false;
         }
 
-        // 刚起飞的前 15 ticks（0.75秒）处于爬升阶段，禁止触发高空锁敌
         if (player.isFallFlying() && flightTicks < 15) {
             return false;
         }
@@ -149,7 +191,10 @@ public class SmoothAimMod implements ClientModInitializer {
         boolean isGlidingHigh = player.isFallFlying();
         boolean isHighDrop = !player.onGround() && player.getDeltaMovement().y < -0.45;
         boolean holdingAerialWeaponHigh = !player.onGround()
-                && (mainHand.is(Items.MACE) || mainHand.is(Items.TRIDENT) || mainHand.is(Items.FIREWORK_ROCKET));
+                && (mainHand.is(Items.MACE)
+                || mainHand.is(Items.TRIDENT)
+                || mainHand.is(Items.FIREWORK_ROCKET)
+                || isCustomTriggerItem(mainHand, cfg));
 
         return isGlidingHigh || isHighDrop || holdingAerialWeaponHigh;
     }
@@ -164,7 +209,7 @@ public class SmoothAimMod implements ClientModInitializer {
 
         boolean aerialMode = isAerialDiveReady(player, cfg);
 
-        if (cfg.weaponOnly && !aerialMode && !isCombatWeapon(player.getMainHandItem())) {
+        if (cfg.weaponOnly && !aerialMode && !isCombatOrCustomWeapon(player.getMainHandItem(), cfg)) {
             updateLastAngles(player);
             clearAllLockState();
             return;
@@ -174,7 +219,6 @@ public class SmoothAimMod implements ClientModInitializer {
         float rawDeltaPitch = player.getXRot() - lastPitch;
         float mouseMoveMag = (float) Math.hypot(rawDeltaYaw, rawDeltaPitch);
 
-        // 只要玩家主动大幅甩动鼠标（超过 9 度），立刻释放锁定，绝不跟手抢控制权
         if (mouseMoveMag > 9.0f) {
             lockedTarget = null;
         }
@@ -186,7 +230,6 @@ public class SmoothAimMod implements ClientModInitializer {
         float activeSmooth = aerialMode ? cfg.aerialSmoothFactor : cfg.smoothFactor;
         int requiredDelayTicks = Math.max(0, Math.round((aerialMode ? cfg.aerialLockDelaySec : cfg.meleeLockDelaySec) * 20.0f));
 
-        // 模式切换时重置锁定，避免地面与高空目标混淆
         if (lockedInAerialMode != aerialMode) {
             lockedTarget = null;
             hoveringEntityId = -1;
@@ -194,8 +237,6 @@ public class SmoothAimMod implements ClientModInitializer {
             lockedInAerialMode = aerialMode;
         }
 
-        // 1. 第一阶段（未锁定状态）：只有当十字准星射线【真正指在目标物理碰撞箱上】且持续达到延迟时间，才触发锁定！
-        //    （此时绝不使用大圆圈吸人，路过任何生物都不会偏转准星）
         LivingEntity crosshairEntity = findEntityDirectlyUnderCrosshair(player, cfg, activeRange);
         if (crosshairEntity != null) {
             if (crosshairEntity.getId() == hoveringEntityId) {
@@ -205,20 +246,17 @@ public class SmoothAimMod implements ClientModInitializer {
                 hoverTicks = 1;
             }
 
-            // 只有凝视时间达到要求，才正式锁定这个目标！
             if (lockedTarget == null && hoverTicks >= requiredDelayTicks) {
                 lockedTarget = crosshairEntity;
                 lockedInAerialMode = aerialMode;
             }
         } else {
-            // 准星移开实体碰撞箱后，凝视蓄力快速清零
             hoverTicks = Math.max(0, hoverTicks - 2);
             if (hoverTicks == 0) {
                 hoveringEntityId = -1;
             }
         }
 
-        // 2. 第二阶段（已正式锁定状态）：仅限在已锁定目标的“无形圆圈”范围内维持柔和跟随
         if (lockedTarget != null) {
             if (!isLockedTargetStillInsideAura(player, lockedTarget, cfg, activeRange, activeAuraRadius, aerialMode)) {
                 lockedTarget = null;
@@ -228,7 +266,6 @@ public class SmoothAimMod implements ClientModInitializer {
             return;
         }
 
-        // 3. 计算目标真实碰撞箱内部的最佳命中点，进行极其柔和的辅助跟踪
         Vec3 eyePos = player.getEyePosition();
         Vec3 targetHitPoint = computeExactHitboxAimPoint(player, lockedTarget, cfg, aerialMode);
 
@@ -241,7 +278,6 @@ public class SmoothAimMod implements ClientModInitializer {
         float yawError = Mth.wrapDegrees(desiredYaw - player.getYRot());
         float pitchError = desiredPitch - player.getXRot();
 
-        // 如果玩家正在主动反向拉动鼠标想脱离目标，立刻减弱或让出控制权，保证随时轻松甩开
         if (mouseMoveMag > 1.2f) {
             boolean fightingYaw = (rawDeltaYaw * yawError) < 0 && Math.abs(rawDeltaYaw) > 1.5f;
             boolean fightingPitch = (rawDeltaPitch * pitchError) < 0 && Math.abs(rawDeltaPitch) > 1.5f;
@@ -256,7 +292,6 @@ public class SmoothAimMod implements ClientModInitializer {
             return;
         }
 
-        // 严格按照设定的 smoothFactor 执行，绝不暗中放大，保证手感细腻不生硬
         float stepYaw = yawError * activeSmooth;
         float stepPitch = pitchError * activeSmooth;
 
@@ -265,10 +300,6 @@ public class SmoothAimMod implements ClientModInitializer {
         updateLastAngles(player);
     }
 
-    /**
-     * 严格射线检测：只有十字准星真正指向目标的物理碰撞箱（仅略微放宽 0.12 格防网络延迟抖动）时才返回目标。
-     * 绝不提前用大圆圈吸人！
-     */
     private LivingEntity findEntityDirectlyUnderCrosshair(LocalPlayer player, SmoothAimConfig cfg, double maxRange) {
         Vec3 eyePos = player.getEyePosition();
         Vec3 lookVec = player.getLookAngle().normalize();
@@ -290,7 +321,6 @@ public class SmoothAimMod implements ClientModInitializer {
 
         for (Entity entity : candidates) {
             LivingEntity living = (LivingEntity) entity;
-            // 仅对真实碰撞箱做 0.12 格微小容差，确保准星真的指在人身上
             AABB hitBox = living.getBoundingBox().inflate(0.12);
             Optional<Vec3> hitPoint = hitBox.clip(eyePos, endPos);
             if (hitPoint.isPresent()) {
@@ -304,9 +334,6 @@ public class SmoothAimMod implements ClientModInitializer {
         return closestHit;
     }
 
-    /**
-     * 只有已经正式锁定的目标，才会检查其是否仍在“无形圆圈”范围内维持跟随
-     */
     private boolean isLockedTargetStillInsideAura(LocalPlayer player, LivingEntity target, SmoothAimConfig cfg,
                                                   double maxRange, double auraRadius, boolean aerialMode) {
         if (target == null || !target.isAlive() || target.isRemoved()) return false;
@@ -373,8 +400,35 @@ public class SmoothAimMod implements ClientModInitializer {
         return id != null && id.getPath().contains("spear");
     }
 
-    private boolean isCombatWeapon(ItemStack stack) {
+    private boolean isCustomTriggerItem(ItemStack stack, SmoothAimConfig cfg) {
+        if (stack.isEmpty() || cfg.customTriggerItems == null || cfg.customTriggerItems.isEmpty()) {
+            return false;
+        }
+        Identifier id = BuiltInRegistries.ITEM.getKey(stack.getItem());
+        if (id == null) return false;
+
+        String shortPath = id.getPath().toLowerCase(Locale.ROOT);
+        String fullId = id.toString().toLowerCase(Locale.ROOT);
+
+        for (String raw : cfg.customTriggerItems) {
+            if (raw == null || raw.isBlank()) continue;
+            String entry = raw.trim().toLowerCase(Locale.ROOT);
+            if (entry.equals(shortPath) || entry.equals(fullId)) {
+                return true;
+            }
+            // 支持通配关键词，例如填 "*pearl" 或 "pearl" 匹配末影珍珠
+            if (entry.startsWith("*") && entry.length() > 1 && shortPath.endsWith(entry.substring(1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isCombatOrCustomWeapon(ItemStack stack, SmoothAimConfig cfg) {
         if (stack.isEmpty()) return false;
+        if (isCustomTriggerItem(stack, cfg)) {
+            return true;
+        }
         if (stack.is(Items.MACE) || stack.is(Items.BOW) || stack.is(Items.CROSSBOW)
                 || stack.is(Items.TRIDENT) || stack.is(Items.WIND_CHARGE)) {
             return true;
