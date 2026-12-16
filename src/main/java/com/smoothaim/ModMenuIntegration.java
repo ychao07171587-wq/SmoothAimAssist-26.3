@@ -8,6 +8,10 @@ import me.shedaniel.clothconfig2.api.ConfigCategory;
 import me.shedaniel.clothconfig2.api.ConfigEntryBuilder;
 import net.minecraft.network.chat.Component;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
 public class ModMenuIntegration implements ModMenuApi {
     @Override
     public ConfigScreenFactory<?> getModConfigScreenFactory() {
@@ -37,9 +41,45 @@ public class ModMenuIntegration implements ModMenuApi {
                     })
                     .build());
 
-            melee.addEntry(eb.startBooleanToggle(Component.literal("仅手持武器时生效"), cfg.weaponOnly)
+            melee.addEntry(eb.startKeyCodeField(
+                            Component.literal("一键添加/移除当前手持物品快捷键"),
+                            InputConstants.Type.KEYBOARD.getOrCreate(cfg.addHeldItemKey))
+                    .setDefaultValue(InputConstants.Type.KEYBOARD.getOrCreate(InputConstants.KEY_NUMPAD6))
+                    .setKeySaveConsumer(key -> {
+                        cfg.addHeldItemKey = key.getValue();
+                        SmoothAimMod.syncKeyMappingFromConfig();
+                    })
+                    .build());
+
+            melee.addEntry(eb.startBooleanToggle(Component.literal("仅手持武器或自定义物品时生效"), cfg.weaponOnly)
                     .setDefaultValue(true)
                     .setSaveConsumer(val -> cfg.weaponOnly = val)
+                    .build());
+
+            String currentCustomItemsStr = (cfg.customTriggerItems == null || cfg.customTriggerItems.isEmpty())
+                    ? "wind_charge"
+                    : String.join(", ", cfg.customTriggerItems);
+
+            melee.addEntry(eb.startStrField(
+                            Component.literal("自定义触发锁敌物品列表 (英文逗号分隔，如: wind_charge, ender_pearl)"),
+                            currentCustomItemsStr)
+                    .setDefaultValue("wind_charge")
+                    .setTooltip(
+                            Component.literal("填写物品ID（如 wind_charge、ender_pearl、snowball）"),
+                            Component.literal("多个物品用英文逗号隔开；也可在游戏中按快捷键直接添加手持物品")
+                    )
+                    .setSaveConsumer(val -> {
+                        List<String> parsed = new ArrayList<>();
+                        if (val != null && !val.isBlank()) {
+                            for (String part : val.split(",")) {
+                                String cleaned = part.trim().toLowerCase(Locale.ROOT);
+                                if (!cleaned.isEmpty() && !parsed.contains(cleaned)) {
+                                    parsed.add(cleaned);
+                                }
+                            }
+                        }
+                        cfg.customTriggerItems = parsed;
+                    })
                     .build());
 
             melee.addEntry(eb.startBooleanToggle(Component.literal("锁定玩家"), cfg.targetPlayers)
